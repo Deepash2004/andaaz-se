@@ -80,6 +80,7 @@ async (page) => {
   }
   const result = await (await page.request.get(url + "/recipe")).json();
   result.mode = "upload";
+  result.recipe.steps.push({ ...result.recipe.steps[0] });
   await page.route("**/api/jobs", (route) =>
     route.fulfill({ status: 202, json: { status_url: "/api/jobs/mock" } }),
   );
@@ -109,6 +110,15 @@ async (page) => {
     await page.locator("video").evaluate((v) => !v.paused),
     "uploaded playback",
   );
+  await button("Guided cooking").click();
+  for (let step = 1; step < 6; step++) {
+    await button("Next step").click();
+  }
+  await text("Step 6 of 6");
+  await button("Synthetic demo").click();
+  await text("Step 1 of 5");
+  await button("Guided cooking").waitFor();
+  check(await button("Previous step").isDisabled(), "reset selected step");
   await page.unrouteAll();
   await page.goto("http://127.0.0.1:5173");
   return "Desktop, mobile and simulated upload passed";

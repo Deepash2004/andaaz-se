@@ -96,3 +96,11 @@ git status --porcelain
 ```
 
 The [saved report](../evaluation/fixtures/clear/expected.json) contains the frozen fixture inputs' hashes, counts, synthetic semantic reviews and local re-look timing. The [replay instructions and failure case](../evaluation/README.md#replay-a-saved-three-arm-fixture-without-media) describe its limits. Live recording annotation, AWS usage, publication clearance and demo verification are deferred at the operator's request. Resume with source-only annotation when the operator supplies the private recording and consent scope.
+
+## Recipe source navigation fix
+
+From merged UI revision `09c75cc`, reproduced a source-switch regression using intercepted synthetic responses in headless Chrome. Returning from step six of an uploaded recipe to the five-step demo failed to render demo step one with the original component. Keying the recipe view by its media URL resets the selected step and guided state for each source.
+
+`npm --prefix frontend run typecheck` and `npm --prefix frontend run build` passed. The targeted browser check passed at 375 px and 1366 px with no page errors after the fix. The same check failed against the original code. The persistent regression is included in `frontend/browser-check.js`, using its existing successful-upload fixture. This is local synthetic verification. The real recording and demo checks remain pending under issue #3.
+
+At revision 1b07994, the required backend command, python -m unittest discover -s tests -v, also passed all 20 tests in 45.415 seconds using the locked temporary Python environment with FFmpeg on PATH.

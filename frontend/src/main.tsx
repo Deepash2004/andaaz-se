@@ -102,7 +102,7 @@ function App() {
         {upload ? (
           <UploadForm submit={start} />
         ) : result ? (
-          <Recipe data={result} />
+          <Recipe key={result.media_url} data={result} />
         ) : (
           <section className="panel center" role="status">
             {error ? (
