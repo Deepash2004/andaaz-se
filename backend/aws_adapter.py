@@ -292,3 +292,36 @@ class AWSAdapter:
 
 def add_tokens(total, count):
     return total + count if total is not None and count is not None else None
+
+
+def add_aws_arguments(parser):
+    for name in ("aws-profile", "aws-region", "aws-bucket", "aws-prefix", "aws-model"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--aws-max-calls", type=int, choices=range(2, 14), metavar="2–13")
+    parser.add_argument("--aws-evaluate", action="store_true")
+
+
+def configured_adapter(args, *, required=False):
+    config = [args.aws_profile, args.aws_region, args.aws_bucket, args.aws_prefix,
+              args.aws_model, args.aws_max_calls]
+    adapter = None
+    if required or any(config) or args.aws_evaluate:
+        if not all(config) or not args.aws_prefix.strip("/"):
+            raise ValueError("all AWS settings and a nonempty private prefix are required")
+        import boto3
+        from botocore.config import Config
+
+        session = boto3.Session(profile_name=args.aws_profile, region_name=args.aws_region)
+        limits = Config(connect_timeout=5, read_timeout=60, retries={"total_max_attempts": 1})
+        relook_model = None
+        if args.aws_evaluate:
+            from strands.models import BedrockModel
+            relook_model = BedrockModel(boto_session=session, model_id=args.aws_model, streaming=False,
+                                        max_tokens=400, use_native_token_count=False,
+                                        boto_client_config=Config(connect_timeout=3, read_timeout=10,
+                                                                  retries={"total_max_attempts": 1}))
+        adapter = AWSAdapter(*(session.client(service, config=limits)
+                               for service in ("s3", "transcribe", "bedrock-runtime")),
+                             args.aws_bucket, args.aws_prefix, args.aws_region, args.aws_model,
+                             args.aws_max_calls, relook_model=relook_model, baseline=args.aws_evaluate)
+    return adapter

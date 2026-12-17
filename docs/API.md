@@ -51,3 +51,18 @@ The AWS worker detects hard cuts locally with FFmpeg and supplies shot IDs with 
 ### Cue images for the recipe UI
 
 Every recipe step returned over HTTP has a nullable `cue_image_url`. Render it directly as an image source when present and use `cue_description` as the alt text. Keep `cue_ms` for seeking in the original video. The relative URL uses the same `/api` development proxy as playback. The API serves only selected cues for that ready job, as JPEG with `Cache-Control: no-store`. Missing images return 404 and have a null URL in the recipe. Recreate older fixture jobs to generate their synthetic JPEGs. Saved evaluator predictions keep their existing schema.
+
+## Run the live AWS smoke test
+
+Use a consented MP4 excerpt of at most 60 seconds with an audible Hindi instruction and at least one visible cooking action. Supply the approved AWS settings from the worker setup above. Run it from the repository root:
+
+```sh
+uv run --locked python -m backend.aws_smoke private/smoke.mp4 \
+  --aws-profile "$AWS_PROFILE_NAME" --aws-region "$AWS_REGION_NAME" \
+  --aws-bucket "$PRIVATE_BUCKET" --aws-prefix "$PRIVATE_PREFIX" \
+  --aws-model "$APPROVED_MODEL_PROFILE" --aws-max-calls 2 --confirm-live-aws
+```
+
+The confirmation applies to media consent, permitted processing geography and approved spend. This command always enables evaluation and uses the same worker as the API. Each invocation creates a fresh job under `private/aws-smoke/` and can incur new charges. Use the baseline and re-look call estimates above when setting the budget.
+
+Exit status 0 means the worker produced timestamped speech, visual events, a recipe, a parseable raw baseline result and a re-look snapshot linked to its no-agent input. The summary reports hashes, counts and the private artifact location. A short clear clip can have zero re-look calls. Use `--require-inspection` with an ambiguous clip to verify at least one dense inspection model request. A failed run returns nonzero and leaves any captured evidence in the private run directory. This is a feasibility check. Human annotations and offline scoring establish accuracy separately.

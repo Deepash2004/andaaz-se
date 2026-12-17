@@ -104,3 +104,7 @@ From merged UI revision `09c75cc`, reproduced a source-switch regression using i
 `npm --prefix frontend run typecheck` and `npm --prefix frontend run build` passed. The targeted browser check passed at 375 px and 1366 px with no page errors after the fix. The same check failed against the original code. The persistent regression is included in `frontend/browser-check.js`, using its existing successful-upload fixture. This is local synthetic verification. The real recording and demo checks remain pending under issue #3.
 
 At revision 1b07994, the required backend command, python -m unittest discover -s tests -v, also passed all 20 tests in 45.415 seconds using the locked temporary Python environment with FFmpeg on PATH.
+
+## Issue 1 repeatable AWS smoke test
+
+Added `python -m backend.aws_smoke` using the same worker and AWS configuration as the local API. The command requires explicit live confirmation, verifies private artifacts and emits counts and hashes suitable for a redacted progress note. The offline integration test verifies the command with mocked S3, Transcribe and Bedrock, plus the confirmation and required-inspection failure paths. See the [runbook](API.md). Live execution awaits approved inputs.
