@@ -108,3 +108,7 @@ At revision 1b07994, the required backend command, python -m unittest discover -
 ## Issue 1 repeatable AWS smoke test
 
 Added `python -m backend.aws_smoke` using the same worker and AWS configuration as the local API. The command requires explicit live confirmation, verifies private artifacts and emits counts and hashes suitable for a redacted progress note. The offline integration test verifies the command with mocked S3, Transcribe and Bedrock, plus the confirmation and required-inspection failure paths. See the [runbook](API.md). Live execution awaits approved inputs.
+
+## 19 December · Integrated offline quickstart
+
+From merged main revision `b156394`, checked the public README against the merged worker and frontend. Ran `UV_CACHE_DIR=/tmp/andaaz-m0-uv uv run --locked --offline python -m unittest discover -s tests -v` with loopback enabled: all 21 tests passed. Ran `npm --prefix frontend ci`, `npm --prefix frontend run typecheck` and `npm --prefix frontend run build`: all passed. Started local API and Vite in temporary processes and checked the fixture job, recipe JSON, cue JPEG and 206 byte-range playback through Vite's proxy. An initial request reached the proxy before the backend started; the readiness-aware rerun passed. The temporary processes and data were cleaned up. This is integrated synthetic verification. Live cooking footage and AWS checks remain open.
