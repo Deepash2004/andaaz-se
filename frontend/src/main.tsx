@@ -22,7 +22,7 @@ import {
   VolumeX,
   Maximize,
 } from "lucide-react";
-import { run, type Result, type RequestJob } from "./api";
+import { run, savedJob, type Result, type RequestJob } from "./api";
 import "@fontsource-variable/dm-sans";
 import "@fontsource-variable/fraunces";
 import "./style.css";
@@ -59,16 +59,29 @@ function App() {
         setError(e instanceof Error ? e.message : "Connection failed");
     }
   }
+  function clearSavedLink() {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("job")) {
+      url.searchParams.delete("job");
+      window.history.replaceState(null, "", url);
+    }
+  }
   useEffect(() => {
-    start({});
+    try {
+      start(savedJob(window.location.search) ?? {});
+    } catch (e) {
+      clearSavedLink();
+      setError(e instanceof Error ? e.message : "Invalid saved job link.");
+    }
     return () => current.current?.abort();
   }, []);
   function back() {
+    clearSavedLink();
     current.current?.abort();
     setUpload(false);
     setError("");
     last.current = {};
-    if (demo.current) setResult(demo.current);
+    if (demo.current) setResult({ ...demo.current });
     else start({});
   }
   return (
@@ -79,7 +92,7 @@ function App() {
             <CookingPot size={34} />
             Andaaz Se
           </div>
-          {upload || result?.mode === "upload" ? (
+          {upload || result?.mode === "upload" || last.current.resume ? (
             <button onClick={back}>
               <ArrowLeft />
               Synthetic demo
@@ -88,6 +101,7 @@ function App() {
             <button
               className="solid"
               onClick={() => {
+                clearSavedLink();
                 current.current?.abort();
                 setUpload(true);
               }}

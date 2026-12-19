@@ -48,7 +48,7 @@ uv run --locked python -m evaluation.demo_card evaluation/fixtures/clear/expecte
 
 Open the HTML file locally and rehearse the comparison explanation. Replace the input with the approved recording's final report and choose a fresh output filename for the actual demo. The card comes from the evaluator report, so inspect that report's provenance and verify human judgments before presenting it.
 
-Before recording, run the [local quickstart](../README.md#try-the-integrated-app) and [frontend checks](../frontend/README.md#browser-checks). Use a 1366 × 768 or larger recording viewport, readable browser zoom, and a cropped terminal for the comparison. Work from a clean screen with notifications hidden. If the input is synthetic, retain the product's synthetic badge. Show only the capabilities that run in the final captured session.
+For the approved smoke result, use the [saved job link](../docs/API.md#reopen-an-existing-smoke-test-job-in-the-ui) to capture the same recipe that was evaluated without another AWS upload. Before recording, run the [local quickstart](../README.md#try-the-integrated-app) and [frontend checks](../frontend/README.md#browser-checks). Use a 1366 × 768 or larger recording viewport, readable browser zoom, and a cropped terminal for the comparison. Work from a clean screen with notifications hidden. If the input is synthetic, retain the product's synthetic badge. Show only the capabilities that run in the final captured session.
 
 ## Submission draft and sign-off
 

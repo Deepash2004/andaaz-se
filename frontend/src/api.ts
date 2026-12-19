@@ -27,7 +27,22 @@ export type Result = {
   };
   alignment: { match_type: string }[];
 };
-export type RequestJob = { file?: File; key?: string; url?: string };
+export type RequestJob = {
+  file?: File;
+  key?: string;
+  url?: string;
+  resume?: boolean;
+};
+
+export function savedJob(search: string): RequestJob | null {
+  const params = new URLSearchParams(search);
+  if (!params.has("job")) return null;
+  const id = params.get("job") ?? "";
+  if (!/^[0-9a-f]{32}$/.test(id)) {
+    throw new Error("Invalid saved job link. Open a local job ID.");
+  }
+  return { url: "/api/jobs/" + id, resume: true };
+}
 const errors: Record<string, string> = {
   aws_processing_unavailable:
     "Cloud processing is off. The worker cannot extract a recipe from this upload.",
@@ -75,17 +90,26 @@ export async function run(
     job.url = created.status_url;
   }
   while (!signal.aborted) {
-    const state = await request<{ status: string; error: string }>(
-      job.url,
-      signal,
-    );
+    const state = await request<{
+      status: string;
+      error: string;
+      mode?: string;
+    }>(job.url, signal);
     if (state.status === "failed")
       throw new Error(
         errors[state.error] ?? state.error ?? "Processing failed.",
       );
     if (state.status === "ready") {
       const data = await request<Result>(job.url + "/recipe", signal);
-      if (data.mode !== (file ? "upload" : "fixture"))
+      const expectedMode = job.resume
+        ? state.mode
+        : file
+          ? "upload"
+          : "fixture";
+      if (
+        !["upload", "fixture"].includes(expectedMode ?? "") ||
+        data.mode !== expectedMode
+      )
         throw new Error("Unexpected recipe source.");
       if (!data.recipe.steps.length)
         throw new Error("No cooking steps were found.");

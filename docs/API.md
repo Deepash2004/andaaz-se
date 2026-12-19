@@ -66,3 +66,14 @@ uv run --locked python -m backend.aws_smoke private/smoke.mp4 \
 The confirmation applies to media consent, permitted processing geography and approved spend. This command always enables evaluation and uses the same worker as the API. Each invocation creates a fresh job under `private/aws-smoke/` and can incur new charges. Use the baseline and re-look call estimates above when setting the budget.
 
 Exit status 0 means the worker produced timestamped speech, visual events, a recipe, a parseable raw baseline result and a re-look snapshot linked to its no-agent input. The summary reports hashes, counts and the private artifact location. A short clear clip can have zero re-look calls. Use `--require-inspection` with an ambiguous clip to verify at least one dense inspection model request. A failed run returns nonzero and leaves any captured evidence in the private run directory. This is a feasibility check. Human annotations and offline scoring establish accuracy separately.
+
+### Reopen an existing smoke-test job in the UI
+
+Use the private `artifacts` path and `job_id` printed by the smoke command. On the machine holding the approved run, start the backend with the run directory (the parent of the job's artifact directory), then start the frontend.
+
+```sh
+uv run --locked python -m backend.local_api --data private/aws-smoke/run-YOUR_RUN_DIRECTORY
+npm --prefix frontend run dev
+```
+
+Open `http://127.0.0.1:5173/?job=YOUR_JOB_ID` with the 32-character job ID. The app polls and fetches that existing job without creating a new upload. A ready job works with the worker's AWS configuration disabled. The synthetic demo button returns to the normal demo. Use a completed approved run and retain its original source and artifacts privately.
