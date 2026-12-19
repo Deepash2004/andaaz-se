@@ -67,6 +67,56 @@ async (page) => {
     await button("Create recipe").click();
     await page.getByText(/Cloud processing is off/).waitFor({ timeout: 10000 });
   }
+  // Reopen a finished local fixture by ID. Neither loading nor refreshing should create a second job.
+  const saved = await (
+    await page.request.post("http://127.0.0.1:5173/api/fixtures")
+  ).json();
+  const savedId = saved.status_url.split("/").pop();
+  const posts = [];
+  const observe = (request) => {
+    if (request.method() === "POST" && request.url().includes("/api/"))
+      posts.push(request.url());
+  };
+  page.on("request", observe);
+  await page.goto("http://127.0.0.1:5173/?job=" + savedId);
+  await text("Step 1 of 5");
+  await page.reload();
+  await text("Step 1 of 5");
+  check(posts.length === 0, "saved recipe queued an extra job");
+  // Exercise the saved-upload mode using an intercepted result of the same synthetic job.
+  const savedResult = await (
+    await page.request.get(
+      "http://127.0.0.1:5173" + saved.status_url + "/recipe",
+    )
+  ).json();
+  savedResult.mode = "upload";
+  await page.route("**" + saved.status_url, (route) =>
+    route.fulfill({ json: { mode: "upload", status: "ready", error: null } }),
+  );
+  await page.route("**" + saved.status_url + "/recipe", (route) =>
+    route.fulfill({ json: savedResult }),
+  );
+  await page.reload();
+  await text("Uploaded video");
+  await page
+    .getByRole("img", { name: "Before the action" })
+    .evaluate((img) => img.decode());
+  check(posts.length === 0, "saved upload queued an extra job");
+  await page.unrouteAll();
+  await button("Synthetic demo").click();
+  await text("Step 1 of 5");
+  await button("Upload video").waitFor();
+  check(
+    !new URL(page.url()).searchParams.has("job"),
+    "saved recipe link was retained",
+  );
+  posts.length = 0;
+  await page.goto("http://127.0.0.1:5173/?job=invalid");
+  await text("Invalid saved job link. Open a local job ID.");
+  check(posts.length === 0, "invalid recipe link queued a job");
+  page.off("request", observe);
+  await page.goto("http://127.0.0.1:5173");
+  await text("Step 1 of 5");
   // Simulate a successful upload without contacting AWS. Use the worker's
   // generated MP4 to exercise the real media and cue routes.
   const demo = await (
@@ -122,4 +172,4 @@ async (page) => {
   await page.unrouteAll();
   await page.goto("http://127.0.0.1:5173");
   return "Desktop, mobile and simulated upload passed";
-}
+};
