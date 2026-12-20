@@ -23,6 +23,23 @@ Render the `fixture` mode as synthetic. Its blank MP4 carries the playback clock
 
 ## Enable the AWS worker
 
+### Local Whisper with Bedrock
+
+Install Whisper.cpp and a multilingual GGML model. For an AWS CLI profile created with `aws login`, run `uv sync --locked --extra aws-login` first. Use the CLI’s named profile for local development and omit the profile flag on EC2 to use the instance role.
+
+```sh
+uv run --locked --extra aws-login python -m backend.local_api \
+  --aws-profile andaaz --aws-region ap-south-1 \
+  --aws-model qwen.qwen3-vl-235b-a22b --aws-max-calls 2 \
+  --whisper-model /path/to/ggml-base.bin
+```
+
+The worker extracts audio on the same machine, keeps Whisper's original `whisper.json` and records the first audio frame's offset in `whisper.timing.json`. `transcript.json` uses video-relative milliseconds. The standard run sends transcripts and sampled JPEG frames to Bedrock and keeps the original video on the worker. Use a separate data directory for the pilot while older Transcribe jobs are unfinished. Completed jobs can still replay locally.
+
+The [pilot deployment runbook](../deploy/README.md) describes the EC2 and Cognito stack and HTTPS setup.
+
+### Amazon Transcribe configuration
+
 After approving the account, private prefix, processing geography, budget and recording consent, run:
 
 ```sh
@@ -53,6 +70,17 @@ The AWS worker detects hard cuts locally with FFmpeg and supplies shot IDs with 
 Every recipe step returned over HTTP has a nullable `cue_image_url`. Render it directly as an image source when present and use `cue_description` as the alt text. Keep `cue_ms` for seeking in the original video. The relative URL uses the same `/api` development proxy as playback. The API serves only selected cues for that ready job, as JPEG with `Cache-Control: no-store`. Missing images return 404 and have a null URL in the recipe. Recreate older fixture jobs to generate their synthetic JPEGs. Saved evaluator predictions keep their existing schema.
 
 ## Run the live AWS smoke test
+
+For the Mumbai Whisper smoke test, use the approved short clip and omit whole-video evaluation. Qwen3 VL accepts sampled images and text. The smoke test checks transcript, visual events and recipe output.
+
+```sh
+uv run --locked --extra aws-login python -m backend.aws_smoke private/smoke.mp4 \
+  --aws-profile andaaz --aws-region ap-south-1 \
+  --aws-model qwen.qwen3-vl-235b-a22b --aws-max-calls 2 \
+  --whisper-model /path/to/ggml-base.bin --confirm-live-aws
+```
+
+### Whole-video evaluation with Transcribe
 
 Use a consented MP4 excerpt of at most 60 seconds with an audible Hindi instruction and at least one visible cooking action. Supply the approved AWS settings from the worker setup above. Run it from the repository root:
 

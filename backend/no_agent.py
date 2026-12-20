@@ -117,8 +117,13 @@ def align(speech, visuals, settings):
             "match_type": "uncertain_match" if candidates or speech.intent != "affirmed" else "audio_only"}
 
 
+def grounded_speech(event, segment, duration):
+    return bool(segment and segment.interval.start_ms <= event.interval.start_ms <=
+                event.interval.end_ms <= segment.interval.end_ms <= duration and event.quote in segment.text)
+
+
 def validate_inputs(extraction, pack, protocol):
-    raw_segments = json.loads(pack["request"]["messages"][0]["content"][1]["text"])["transcript"]
+    raw_segments = json.loads(pack["request"]["messages"][0]["content"][-1]["text"])["transcript"]
     if digest(raw_segments) != protocol["transcript_sha256"]:
         raise ValueError("transcript differs from the frozen source")
     segments = index([Segment.model_validate(row) for row in raw_segments])
@@ -127,10 +132,7 @@ def validate_inputs(extraction, pack, protocol):
     frames = index(extraction.frames)
     duration = protocol["duration_ms"]
     for event in extraction.speech:
-        segment = segments.get(event.segment_id)
-        if (not segment or not segment.interval.start_ms <= event.interval.start_ms <=
-                event.interval.end_ms <= segment.interval.end_ms <= duration
-                or event.quote not in segment.text):
+        if not grounded_speech(event, segments.get(event.segment_id), duration):
             raise ValueError(f"speech evidence does not ground {event.id}")
     if any(frame.timestamp_ms > duration for frame in frames.values()):
         raise ValueError("frame outside source duration")

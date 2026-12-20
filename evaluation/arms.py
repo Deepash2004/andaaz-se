@@ -12,6 +12,8 @@ from evaluation.protocol import BaselineCapture, Digest, Ms, NoAgentCheckpoint, 
 def capture_baseline(pack, client):
     """Call an injected Bedrock client once. An offline test injects a stub client."""
     protocol, fingerprint = verify_pack(pack)
+    if "video" not in pack["request"]["messages"][0]["content"][0]:
+        raise ValueError("baseline requires a frozen video input")
     if client.meta.region_name != protocol["region"]:
         raise ValueError("client region differs from the frozen region")
     retries = client.meta.config.retries or {}

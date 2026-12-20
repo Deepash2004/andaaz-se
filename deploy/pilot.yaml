@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Single-instance Andaaz Se pilot with invite-only sign-in
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnet:
+    Type: AWS::EC2::Subnet::Id
+  UbuntuAmi:
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 24.04 LTS amd64 AMI in the deployment region
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, c7i-flex.large, m7i-flex.large]
+  Hostname:
+    Type: String
+    Default: ''
+    Description: Optional DNS name. Leave empty to use the instance public IPv4 address.
+    AllowedPattern: '([a-z0-9][a-z0-9.-]*\.[a-z]{2,})?'
+  PilotMinutes:
+    Type: Number
+    Default: 120
+    MinValue: 30
+    MaxValue: 120
+  LoginDomainPrefix:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9-]{0,61}[a-z0-9]'
+Conditions:
+  CustomHostname: !Not [!Equals [!Ref Hostname, '']]
+  Burstable: !Equals [!Ref InstanceType, t3.small]
+Resources:
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: InvokeMumbaiVisionModel
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/qwen.qwen3-vl-235b-a22b
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/default
+              - Effect: Allow
+                Action: cognito-idp:DescribeUserPoolClient
+                Resource: !GetAtt Testers.Arn
+  WorkerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WorkerRole]
+  WebAccess:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web traffic and certificate validation only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  Worker:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref WorkerProfile
+      CreditSpecification: !If [Burstable, {CPUCredits: standard}, !Ref 'AWS::NoValue']
+      InstanceInitiatedShutdownBehavior: terminate
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          /sbin/shutdown -P +${PilotMinutes} 'Andaaz Se pilot credit window ended'
+      MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeType: gp3, VolumeSize: 24, Encrypted: true, DeleteOnTermination: true}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref PublicSubnet
+          GroupSet: [!Ref WebAccess]
+      Tags:
+        - {Key: Name, Value: andaaz-se-pilot}
+  Testers:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-testers'
+      UserPoolTier: LITE
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      UsernameAttributes: [email]
+      UsernameConfiguration: {CaseSensitive: false}
+      AutoVerifiedAttributes: [email]
+  TesterClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Testers
+      ClientName: andaaz-se-pilot
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+      CallbackURLs:
+        - !If [CustomHostname, !Sub 'https://${Hostname}/oauth2/callback', !Sub 'https://${Worker.PublicIp}/oauth2/callback']
+      LogoutURLs:
+        - !If [CustomHostname, !Sub 'https://${Hostname}/', !Sub 'https://${Worker.PublicIp}/']
+  TesterLogin:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref LoginDomainPrefix
+      UserPoolId: !Ref Testers
+      ManagedLoginVersion: 1
+Outputs:
+  WorkerId:
+    Value: !Ref Worker
+  PublicIp:
+    Value: !GetAtt Worker.PublicIp
+  PublicUrl:
+    Value: !If [CustomHostname, !Sub 'https://${Hostname}', !Sub 'https://${Worker.PublicIp}']
+  UserPoolId:
+    Value: !Ref Testers
+  AppClientId:
+    Value: !Ref TesterClient
+  Issuer:
+    Value: !Sub https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Testers}

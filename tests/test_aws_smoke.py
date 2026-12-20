@@ -32,8 +32,9 @@ class SmokeCommandTests(unittest.TestCase):
                 if "video" in blocks[0]:
                     result = {"title": "fixture", "steps": [], "ingredients": [], "links": [], "uncertainties": []}
                 elif len(blocks) == 2:
-                    result = [{"id": "utterance", "segment_id": "s1", "quote": "milk",
-                               "interval": {"start_ms": 0, "end_ms": 100}, "action": "add", "ingredient": "milk"}]
+                    segment = json.loads(blocks[1]["text"])[0]
+                    result = [{"id": "utterance", "segment_id": segment["id"], "quote": "milk",
+                               "interval": segment["interval"], "action": "add", "ingredient": "milk"}]
                 else:
                     result = [{"id": "addition", "frame_id": "frame-001", "description": "Add milk",
                                "interval": {"start_ms": 0, "end_ms": 0}, "action": "add", "ingredient": "milk"}]
@@ -59,3 +60,43 @@ class SmokeCommandTests(unittest.TestCase):
                 self.assertEqual(main(["clip.mp4", "--confirm-live-aws", "--require-inspection"],
                                       adapter_factory=factory), 1)
             self.assertEqual(json.loads(error.getvalue())["error"], "inspection_not_exercised")
+
+            whisper = Mock(model_sha256="0" * 64)
+            def capture_whisper(_source, path):
+                path.write_text(json.dumps({
+                    "transcription": [{"offsets": {"from": 0, "to": 80}, "text": "milk"}],
+                }))
+                path.with_suffix(".timing.json").write_text(json.dumps({"audio_start_ms": 20}))
+
+            whisper.capture.side_effect = capture_whisper
+            model.reset_mock()
+            def fenced_converse(**kwargs):
+                response = converse(**kwargs)
+                content = response["output"]["message"]["content"][0]
+                if len(kwargs["messages"][0]["content"]) == 2:
+                    rows = json.loads(content["text"])
+                    rows.append(dict(rows[0], id="unsupported", quote="ungrounded"))
+                    content["text"] = json.dumps(rows)
+                content["text"] = "```json\n" + content["text"] + "\n```"
+                return response
+
+            model.converse.side_effect = fenced_converse
+            s3.reset_mock()
+            asr.reset_mock()
+            factory.return_value = AWSAdapter(s3, asr, model, None, None, "ap-south-1", "profile", 2,
+                                              whisper=whisper)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main(["clip.mp4", "--confirm-live-aws", "--whisper-model", "local.bin"],
+                                      adapter_factory=factory), 0)
+            summary = json.loads(output.getvalue())
+            self.assertEqual(summary["baseline_model_calls"], 0)
+            self.assertEqual(summary["extraction_model_calls"], 2)
+            artifacts = Path(summary["artifacts"])
+            self.assertTrue((artifacts / "whisper.json").is_file())
+            self.assertFalse((artifacts / "transcribe.json").exists())
+            self.assertEqual(json.loads((artifacts / "transcript.json").read_text())[0]["interval"],
+                             {"start_ms": 20, "end_ms": 100})
+            self.assertEqual(len(json.loads((artifacts / "events.json").read_text())["speech"]), 1)
+            self.assertEqual(s3.mock_calls, [])
+            self.assertEqual(asr.mock_calls, [])
+            whisper.capture.assert_called_once()

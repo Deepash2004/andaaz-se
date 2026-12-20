@@ -1,6 +1,8 @@
 """Opt-in AWS extraction for the local worker."""
 import asyncio
 import json
+import re
+import shutil
 import tempfile
 import subprocess
 import time
@@ -10,10 +12,11 @@ from types import SimpleNamespace
 from botocore.exceptions import BotoCoreError, ClientError
 
 from backend.cues import PTS, batch_frames, cue_allowed, detect_cuts
-from backend.no_agent import Speech, Visual, build_snapshot
+from backend.no_agent import Speech, Visual, build_snapshot, grounded_speech
 from backend.relook import INSPECTION_MARGIN_MS, run_relook
+from backend.whisper import WhisperError, WhisperTranscriber, whisper_segments
 from evaluation.arms import capture_baseline, capture_no_agent
-from evaluation.protocol import prepare, read
+from evaluation.protocol import Segment, prepare, read
 
 
 class ProcessingError(Exception):
@@ -66,12 +69,24 @@ def transcript_segments(raw):
     return segments
 
 
+def extraction_rows(result):
+    if result["stopReason"] != "end_turn":
+        raise ProcessingError("invalid_model_output")
+    content = "".join(block["text"] for block in result["output"]["message"]["content"] if "text" in block).strip()
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", content, flags=re.IGNORECASE | re.DOTALL)
+    rows = json.loads(fenced[1] if fenced else content)
+    if not isinstance(rows, list):
+        raise ProcessingError("invalid_model_output")
+    return rows
+
+
 class AWSAdapter:
     def __init__(self, s3, transcribe, bedrock, bucket, prefix, region, model, max_calls,
-                 *, poll_seconds=3, poll_limit=100, relook_model=None, baseline=False):
+                 *, poll_seconds=3, poll_limit=100, relook_model=None, baseline=False, whisper=None):
         self.s3, self.transcribe, self.bedrock = s3, transcribe, bedrock
-        self.bucket, self.prefix, self.region, self.model = bucket, prefix.strip("/"), region, model
+        self.bucket, self.prefix, self.region, self.model = bucket, (prefix or "").strip("/"), region, model
         self.relook_model, self.baseline = relook_model, baseline
+        self.whisper = whisper
         self.max_calls, self.poll_seconds, self.poll_limit = max_calls, poll_seconds, poll_limit
 
     def transcribe_source(self, job, source_uri, output_key):
@@ -101,12 +116,15 @@ class AWSAdapter:
         started = time.monotonic()
         source = folder / "source.mp4"
         key = f"{self.prefix}/{job}/source.mp4"
-        uri = f"s3://{self.bucket}/{key}"
+        uri = f"s3://{self.bucket}/{key}" if self.whisper is None or self.baseline else None
         try:
             config_path = folder / "aws-config.json"
             config = {"bucket": self.bucket, "prefix": self.prefix, "region": self.region,
                       "model": self.model, "max_calls": self.max_calls,
                       "baseline": self.baseline, "relook": self.relook_model is not None}
+            if self.whisper is not None:
+                config["asr"] = {"provider": "whisper.cpp", "model_sha256": self.whisper.model_sha256,
+                                 "language": "hi"}
             if config_path.exists() and read(config_path) != config:
                 raise ProcessingError("aws_config_changed")
             if not config_path.exists():
@@ -116,7 +134,9 @@ class AWSAdapter:
             return self.extract(job, folder, source, key, uri, metadata, started)
         except (ClientError, BotoCoreError) as error:
             raise ProcessingError("aws_service_error") from error
-        except (KeyError, TypeError, ValueError) as error:
+        except WhisperError as error:
+            raise ProcessingError(str(error)) from error
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ProcessingError("invalid_extraction") from error
         except (subprocess.SubprocessError, OSError) as error:
             raise ProcessingError("frame_extraction_failed") from error
@@ -126,12 +146,20 @@ class AWSAdapter:
         max_frames = min(60, (self.max_calls - 1) * 5)
         interval = metadata["duration_ms"] / 1000 / max_frames + 0.05
         samples = sample_frames(source, folder, interval)[:max_frames]
-        raw_path = folder / "transcribe.json"
-        if not raw_path.exists():
-            with source.open("rb") as stream:
-                self.s3.put_object(Bucket=self.bucket, Key=key, Body=stream, ContentType="video/mp4")
-            save(raw_path, self.transcribe_source(job, uri, f"{self.prefix}/{job}/transcribe.json"))
-        transcript = transcript_segments(read(raw_path))
+        if self.whisper is None:
+            raw_path = folder / "transcribe.json"
+            if not raw_path.exists():
+                self.upload_source(source, key)
+                save(raw_path, self.transcribe_source(job, uri, f"{self.prefix}/{job}/transcribe.json"))
+            transcript = transcript_segments(read(raw_path))
+        else:
+            raw_path = folder / "whisper.json"
+            if not raw_path.exists():
+                if self.baseline:
+                    self.upload_source(source, key)
+                self.whisper.capture(source, raw_path)
+            timing = read(raw_path.with_suffix(".timing.json"))
+            transcript = whisper_segments(read(raw_path), metadata["duration_ms"], timing["audio_start_ms"])
         transcript_path = folder / "transcript.json"
         save(transcript_path, transcript)
         pack = prepare(SimpleNamespace(media=source, transcript=transcript_path, s3_uri=uri, region=self.region,
@@ -158,19 +186,17 @@ class AWSAdapter:
             usage = result.get("usage", {})
             input_tokens = add_tokens(input_tokens, usage.get("inputTokens"))
             output_tokens = add_tokens(output_tokens, usage.get("outputTokens"))
-            if result["stopReason"] != "end_turn":
-                raise ProcessingError("invalid_model_output")
-            rows = json.loads("".join(block["text"] for block in result["output"]["message"]["content"]
-                                      if "text" in block))
-            if not isinstance(rows, list):
-                raise ProcessingError("invalid_model_output")
-            return rows
+            return extraction_rows(result)
 
-        speech = [Speech.model_validate(row).model_dump() for row in ask(
+        speech = [Speech.model_validate(row) for row in ask(
             "speech", "Extract distinct cooking utterances. Quote an exact substring of a single segment. "
             "Use that segment's interval for timestamps. Use add, stir, roast or simmer where applicable. "
             "Mark negation and conditional language.", Speech.model_json_schema(),
             [{"text": json.dumps(transcript, ensure_ascii=False)}])]
+        if self.whisper is not None:
+            segments = {row["id"]: Segment.model_validate(row) for row in transcript}
+            speech = [event for event in speech
+                      if grounded_speech(event, segments.get(event.segment_id), metadata["duration_ms"])]
         cuts = detect_cuts(source)
         frames, visual = [], []
         for offset in range(0, len(samples), 5):
@@ -204,14 +230,19 @@ class AWSAdapter:
                 }).model_dump())
         if not visual and not speech:
             raise ProcessingError("no_cooking_evidence")
-        events = {"protocol_sha256": pack["protocol_sha256"], "pipeline_revision": "aws-extraction-v1",
+        revision = "whisper-extraction-v1" if self.whisper is not None else "aws-extraction-v1"
+        events = {"protocol_sha256": pack["protocol_sha256"], "pipeline_revision": revision,
                   "usage": {"elapsed_ms": round((time.monotonic() - started) * 1000), "model_calls": calls,
                             "input_tokens": input_tokens, "output_tokens": output_tokens},
-                  "speech": speech, "visual": visual, "frames": frames}
+                  "speech": [event.model_dump() for event in speech], "visual": visual, "frames": frames}
         save(folder / "events.json", events)
         upstream = folder / "upstream.json"
         save(upstream, build_snapshot(pack, events))
         self.evaluate(folder, source, pack, events)
+
+    def upload_source(self, source, key):
+        with source.open("rb") as stream:
+            self.s3.put_object(Bucket=self.bucket, Key=key, Body=stream, ContentType="video/mp4")
 
     def evaluate(self, folder, source, pack, events):
         upstream = folder / "upstream.json"
@@ -299,15 +330,26 @@ def add_aws_arguments(parser):
         parser.add_argument("--" + name)
     parser.add_argument("--aws-max-calls", type=int, choices=range(2, 14), metavar="2–13")
     parser.add_argument("--aws-evaluate", action="store_true")
+    parser.add_argument("--whisper-model", type=Path, help="Use a local multilingual GGML model for Hindi ASR")
+    parser.add_argument("--whisper-bin", default="whisper-cli", help="Path or name of the whisper.cpp CLI")
 
 
 def configured_adapter(args, *, required=False):
-    config = [args.aws_profile, args.aws_region, args.aws_bucket, args.aws_prefix,
-              args.aws_model, args.aws_max_calls]
+    config = [args.aws_region, args.aws_model, args.aws_max_calls]
     adapter = None
-    if required or any(config) or args.aws_evaluate:
-        if not all(config) or not args.aws_prefix.strip("/"):
-            raise ValueError("all AWS settings and a nonempty private prefix are required")
+    if required or any(config) or any((args.aws_profile, args.aws_bucket, args.aws_prefix,
+                                       args.aws_evaluate, args.whisper_model)):
+        if not all(config):
+            raise ValueError("AWS region, Bedrock model and call limit are required")
+        needs_s3 = args.whisper_model is None or args.aws_evaluate
+        if needs_s3 and not (args.aws_bucket and (args.aws_prefix or "").strip("/")):
+            raise ValueError("Transcribe and whole-video evaluation require a private bucket and prefix")
+        whisper = None
+        if args.whisper_model is not None:
+            executable = shutil.which(args.whisper_bin)
+            if not executable or not args.whisper_model.is_file():
+                raise ValueError("Whisper requires an executable CLI and a multilingual GGML model file")
+            whisper = WhisperTranscriber(executable, args.whisper_model)
         import boto3
         from botocore.config import Config
 
@@ -320,8 +362,10 @@ def configured_adapter(args, *, required=False):
                                         max_tokens=400, use_native_token_count=False,
                                         boto_client_config=Config(connect_timeout=3, read_timeout=10,
                                                                   retries={"total_max_attempts": 1}))
-        adapter = AWSAdapter(*(session.client(service, config=limits)
-                               for service in ("s3", "transcribe", "bedrock-runtime")),
+        s3 = session.client("s3", config=limits) if needs_s3 else None
+        transcribe = session.client("transcribe", config=limits) if whisper is None else None
+        adapter = AWSAdapter(s3, transcribe, session.client("bedrock-runtime", config=limits),
                              args.aws_bucket, args.aws_prefix, args.aws_region, args.aws_model,
-                             args.aws_max_calls, relook_model=relook_model, baseline=args.aws_evaluate)
+                             args.aws_max_calls, relook_model=relook_model, baseline=args.aws_evaluate,
+                             whisper=whisper)
     return adapter

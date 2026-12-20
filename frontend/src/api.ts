@@ -49,6 +49,10 @@ const errors: Record<string, string> = {
   invalid_media: "Choose a playable MP4 up to five minutes long.",
   upload_size_limit: "Choose an MP4 up to 150 MiB.",
   expected_mp4: "Choose an MP4 video.",
+  no_speech_detected: "Choose a video with audible cooking instructions.",
+  queue_full: "The worker is busy. Try uploading again in a moment.",
+  pilot_upload_limit: "This pilot has reached its upload limit.",
+  sign_in_required: "Reload the page to sign in again.",
   not_found: "This job is no longer available.",
 };
 async function request<T>(

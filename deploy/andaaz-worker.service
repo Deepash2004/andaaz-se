@@ -1,0 +1,22 @@
+[Unit]
+Description=Andaaz Se job API and Whisper worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=andaaz
+Group=andaaz
+WorkingDirectory=/opt/andaaz-se
+EnvironmentFile=/etc/andaaz-se/worker.env
+StateDirectory=andaaz-se
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/andaaz-se/.venv/bin/python -m backend.local_api --data /var/lib/andaaz-se/jobs --public-origin ${ANDAAZ_PUBLIC_ORIGIN} --aws-region ap-south-1 --aws-model qwen.qwen3-vl-235b-a22b --aws-max-calls 2 --whisper-model /opt/andaaz-se-models/ggml-base.bin
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
