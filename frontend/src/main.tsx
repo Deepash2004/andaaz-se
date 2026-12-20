@@ -22,7 +22,20 @@ import {
   VolumeX,
   Maximize,
 } from "lucide-react";
-import { run, savedJob, type Result, type RequestJob } from "./api";
+import {
+  DIRECT_S3_UPLOAD,
+  run,
+  savedJob,
+  type Result,
+  type RequestJob,
+} from "./api";
+import {
+  beginSignIn,
+  completeAuthCallback,
+  isAuthEnabled,
+  isSignedIn,
+  signOut,
+} from "./auth";
 import "@fontsource-variable/dm-sans";
 import "@fontsource-variable/fraunces";
 import "./style.css";
@@ -32,6 +45,7 @@ function App() {
   const [upload, setUpload] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [authed, setAuthed] = useState(() => isSignedIn());
   const current = useRef<AbortController | null>(null);
   const last = useRef<RequestJob>({});
   const demo = useRef<Result | null>(null);
@@ -67,13 +81,23 @@ function App() {
     }
   }
   useEffect(() => {
-    try {
-      start(savedJob(window.location.search) ?? {});
-    } catch (e) {
-      clearSavedLink();
-      setError(e instanceof Error ? e.message : "Invalid saved job link.");
-    }
-    return () => current.current?.abort();
+    let active = true;
+    (async () => {
+      try {
+        const signedIn = await completeAuthCallback();
+        if (!active) return;
+        setAuthed(signedIn);
+        if (signedIn) start(savedJob(window.location.search) ?? {});
+      } catch (e) {
+        if (!active) return;
+        clearSavedLink();
+        setError(e instanceof Error ? e.message : "Invalid saved job link.");
+      }
+    })();
+    return () => {
+      active = false;
+      current.current?.abort();
+    };
   }, []);
   function back() {
     clearSavedLink();
@@ -92,7 +116,11 @@ function App() {
             <CookingPot size={34} />
             Andaaz Se
           </div>
-          {upload || result?.mode === "upload" || last.current.resume ? (
+          {!authed ? (
+            <button className="solid" onClick={() => void beginSignIn()}>
+              Sign in
+            </button>
+          ) : upload || result?.mode === "upload" || last.current.resume ? (
             <button onClick={back}>
               <ArrowLeft />
               Synthetic demo
@@ -113,7 +141,26 @@ function App() {
         </div>
       </header>
       <main className="wrap">
-        {upload ? (
+        {!authed ? (
+          <section className="panel center" role="status">
+            {error ? (
+              <>
+                <TriangleAlert />
+                <h1>Sign-in required</h1>
+                <p>{error}</p>
+              </>
+            ) : (
+              <>
+                <CookingPot size={34} />
+                <h1>Invite-only preview</h1>
+                <p>Sign in with your invited account to view or upload recipes.</p>
+              </>
+            )}
+            <button className="solid" onClick={() => void beginSignIn()}>
+              Sign in
+            </button>
+          </section>
+        ) : upload ? (
           <UploadForm submit={start} />
         ) : result ? (
           <Recipe key={result.media_url} data={result} />
@@ -124,9 +171,19 @@ function App() {
                 <TriangleAlert />
                 <h1>Recipe unavailable</h1>
                 <p>{error}</p>
-                <button onClick={() => start(last.current)}>Retry</button>
+                {error === "Reload the page to sign in again." &&
+                isAuthEnabled() ? (
+                  <button className="solid" onClick={() => void beginSignIn()}>
+                    Sign in again
+                  </button>
+                ) : (
+                  <button onClick={() => start(last.current)}>Retry</button>
+                )}
                 {last.current.file && (
                   <button onClick={back}>Synthetic demo</button>
+                )}
+                {isAuthEnabled() && (
+                  <button onClick={() => signOut()}>Sign out</button>
                 )}
               </>
             ) : (
@@ -172,8 +229,9 @@ function UploadForm({ submit }: { submit: (job: RequestJob) => void }) {
         <p role="alert">Choose a non-empty MP4 within the size limit.</p>
       )}
       <p>
-        The local worker stores your video. Recipe extraction requires AWS and
-        sends the video there when enabled.
+        {DIRECT_S3_UPLOAD
+          ? "Your video is uploaded privately to Amazon S3 and processed asynchronously with Amazon Transcribe and Amazon Bedrock."
+          : "The local worker stores your video. Recipe extraction requires AWS and sends the video there when enabled."}
       </p>
       <label>
         <input type="checkbox" required /> I have permission to process this

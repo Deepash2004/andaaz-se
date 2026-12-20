@@ -1,6 +1,7 @@
 """Opt-in AWS extraction for the local worker."""
 import asyncio
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -12,11 +13,14 @@ from types import SimpleNamespace
 from botocore.exceptions import BotoCoreError, ClientError
 
 from backend.cues import PTS, batch_frames, cue_allowed, detect_cuts
+from backend.logging_config import log_event
 from backend.no_agent import Speech, Visual, build_snapshot, grounded_speech
 from backend.relook import INSPECTION_MARGIN_MS, run_relook
 from backend.whisper import WhisperError, WhisperTranscriber, whisper_segments
 from evaluation.arms import capture_baseline, capture_no_agent
 from evaluation.protocol import Segment, prepare, read
+
+LOGGER = logging.getLogger(__name__)
 
 
 class ProcessingError(Exception):
@@ -82,15 +86,18 @@ def extraction_rows(result):
 
 class AWSAdapter:
     def __init__(self, s3, transcribe, bedrock, bucket, prefix, region, model, max_calls,
-                 *, poll_seconds=3, poll_limit=100, relook_model=None, baseline=False, whisper=None):
+                 *, poll_seconds=3, poll_limit=100, relook_model=None, baseline=False, whisper=None,
+                 source_in_s3=False):
         self.s3, self.transcribe, self.bedrock = s3, transcribe, bedrock
         self.bucket, self.prefix, self.region, self.model = bucket, (prefix or "").strip("/"), region, model
         self.relook_model, self.baseline = relook_model, baseline
         self.whisper = whisper
+        self.source_in_s3 = source_in_s3
         self.max_calls, self.poll_seconds, self.poll_limit = max_calls, poll_seconds, poll_limit
 
     def transcribe_source(self, job, source_uri, output_key):
         name = f"andaaz-{job}"
+        log_event(LOGGER, "transcribe_start", job_id=job, stage="transcribe")
         try:
             self.transcribe.start_transcription_job(
                 TranscriptionJobName=name, LanguageCode="hi-IN", MediaFormat="mp4",
@@ -104,6 +111,7 @@ class AWSAdapter:
             if state["Media"]["MediaFileUri"] != source_uri:
                 raise ProcessingError("transcription_input_mismatch")
             if state["TranscriptionJobStatus"] == "COMPLETED":
+                log_event(LOGGER, "transcribe_complete", job_id=job, stage="transcribe")
                 body = self.s3.get_object(Bucket=self.bucket, Key=output_key)["Body"]
                 with body:
                     return json.load(body)
@@ -149,7 +157,8 @@ class AWSAdapter:
         if self.whisper is None:
             raw_path = folder / "transcribe.json"
             if not raw_path.exists():
-                self.upload_source(source, key)
+                if not self.source_in_s3:
+                    self.upload_source(source, key)
                 save(raw_path, self.transcribe_source(job, uri, f"{self.prefix}/{job}/transcribe.json"))
             transcript = transcript_segments(read(raw_path))
         else:
@@ -235,6 +244,9 @@ class AWSAdapter:
                   "usage": {"elapsed_ms": round((time.monotonic() - started) * 1000), "model_calls": calls,
                             "input_tokens": input_tokens, "output_tokens": output_tokens},
                   "speech": [event.model_dump() for event in speech], "visual": visual, "frames": frames}
+        log_event(LOGGER, "extract_complete", job_id=job, stage="extract",
+                  elapsed_ms=events["usage"]["elapsed_ms"], model_calls=calls,
+                  input_tokens=input_tokens, output_tokens=output_tokens)
         save(folder / "events.json", events)
         upstream = folder / "upstream.json"
         save(upstream, build_snapshot(pack, events))

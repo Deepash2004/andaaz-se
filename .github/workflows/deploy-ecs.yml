@@ -1,0 +1,54 @@
+name: Build and Deploy ECS Services
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment prefix matching deploy/ecs-stack.yaml EnvironmentName
+        required: true
+        default: andaaz-prod
+      region:
+        description: AWS region
+        required: true
+        default: ap-south-1
+  push:
+    branches: [main]
+    paths:
+      - backend/**
+      - evaluation/**
+      - prompts/**
+      - Dockerfile
+      - pyproject.toml
+      - uv.lock
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.AWS_ROLE_TO_ASSUME != ''
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ inputs.region || vars.AWS_REGION || 'ap-south-1' }}
+      ENV_NAME: ${{ inputs.environment || vars.ANDAAZ_ENV_NAME || 'andaaz-prod' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Build and push container image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: ${{ env.ENV_NAME }}-backend
+          TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$REGISTRY/$REPO:$TAG" -t "$REGISTRY/$REPO:latest" .
+          docker push "$REGISTRY/$REPO:$TAG"
+          docker push "$REGISTRY/$REPO:latest"
+      - name: Roll ECS API and Worker services
+        run: |
+          aws ecs update-service --cluster "${ENV_NAME}-cluster" --service "${ENV_NAME}-api" --force-new-deployment
+          aws ecs update-service --cluster "${ENV_NAME}-cluster" --service "${ENV_NAME}-worker" --force-new-deployment

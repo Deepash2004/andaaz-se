@@ -9,7 +9,10 @@ source = { virtual = "." }
 dependencies = [
     { name = "boto3" },
     { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "starlette" },
     { name = "strands-agents" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -22,7 +25,10 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.40,<2" },
     { name = "boto3", extras = ["crt"], marker = "extra == 'aws-login'", specifier = ">=1.40,<2" },
     { name = "pydantic", specifier = ">=2.4,<3" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15,<3" },
+    { name = "starlette", specifier = ">=1.10,<2" },
     { name = "strands-agents", specifier = ">=1,<3" },
+    { name = "uvicorn", specifier = ">=0.58,<1" },
 ]
 provides-extras = ["aws-login"]
 

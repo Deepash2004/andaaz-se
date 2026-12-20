@@ -21,6 +21,21 @@ For upload retries, generate an `Idempotency-Key` per intended job (for example 
 Render the `fixture` mode as synthetic. Its blank MP4 carries the playback clock for authored timestamps. Recipe steps expose independently nullable `speech_ms`, `action_ms`, `cue_ms` and `cue_description`. Convert milliseconds to seconds when setting the player's `currentTime`. Match decisions are in `alignment`, including `uncertain_match`. The fixture worker writes the evaluator's `events.json`, `upstream.json`, `no-agent.json` and `report.json` into `private/local-api/{id}/fixture/`.
 
 
+## Cloud API (ECS Fargate + S3 + SQS + DynamoDB)
+
+When deployed with `backend.cloud_api` and `backend.sqs_worker` (see [deploy/README.md](../deploy/README.md)), the contract extends cleanly to stateless containers and S3 storage:
+
+| Method and path | Request and response |
+| --- | --- |
+| `GET /api/health` | Returns `200 {"status":"ok"}` for ALB target health checks. |
+| `POST /api/uploads` | JSON `{ "size": <bytes>, "content_type": "video/mp4" }`. Returns `200 { "upload_id", "upload_url", "expires_in" }` with a scoped S3 presigned `PUT` URL. |
+| `POST /api/jobs` | JSON `{ "upload_id": "<32-hex>" }` (after uploading to S3) or raw `video/mp4` body, with optional `Idempotency-Key`. Validates object size/type in S3, persists DynamoDB state, enqueues to SQS, and returns `202 { "id", "status_url" }`. |
+| `POST /api/fixtures` | Creates a `fixture` job in DynamoDB, enqueues to SQS, and returns `202`. |
+| `GET /api/jobs/{id}` | Returns `id`, `mode`, `status`, and nullable `error` from DynamoDB (owner-scoped when Cognito JWT auth is enabled). |
+| `GET /api/jobs/{id}/recipe` | Returns `{ mode, media_url, recipe, alignment }` with short-lived presigned S3 `GET` URLs for `media_url` and each available `cue_image_url`. |
+
+In cloud mode, pass Cognito JWTs as `Authorization: Bearer <token>` (or set `ANDAAZ_AUTH_MODE=disabled` when auth is off). The SQS worker runs `AWSAdapter` with `whisper=None`, invoking **Amazon Transcribe** (`hi-IN`) and **Amazon Bedrock**, and writes structured JSON logs to stdout for **Amazon CloudWatch**.
+
 ## Enable the AWS worker
 
 ### Local Whisper with Bedrock

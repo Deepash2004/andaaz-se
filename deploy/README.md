@@ -1,4 +1,86 @@
-# Invite-only pilot on AWS
+# Deployment options on AWS
+
+This repository supports two AWS deployment architectures:
+
+1. **Cloud-native stack (`ecs-stack.yaml` + `amplify.yml`)**: AWS Amplify (React + Vite), CloudFront + ALB + Amazon ECS Fargate (Python API and SQS worker), Amazon S3 (direct presigned uploads, artifacts, and playback), Amazon SQS + DLQ, Amazon DynamoDB (job state and idempotency), Amazon Transcribe (`hi-IN`), Amazon Bedrock, optional Amazon Cognito JWT auth, and Amazon CloudWatch (structured JSON logs, metric filters, alarms, and dashboard).
+2. **Invite-only single-EC2 Mumbai pilot (`pilot.yaml`)**: Runs the built React app, job API, FFmpeg, and CPU Whisper on one EC2 instance with SQLite and Bedrock.
+
+---
+
+## Cloud-native deployment (Amplify + ECS Fargate + S3 + SQS + Transcribe + Bedrock + CloudWatch)
+
+### 1. Create the CloudFormation stack
+
+Deploy [ecs-stack.yaml](ecs-stack.yaml) with `DesiredApiCount=0` and `DesiredWorkerCount=0` first so the ECR repository, S3 bucket, SQS queues, DynamoDB table, ALB, CloudFront distribution, CloudWatch logs/alarms, and optional Cognito/Amplify resources are provisioned before the first container push:
+
+```sh
+aws cloudformation deploy \
+  --region ap-south-1 \
+  --stack-name andaaz-prod \
+  --template-file deploy/ecs-stack.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    EnvironmentName=andaaz-prod \
+    VpcId=vpc-XXXXXXXX \
+    PublicSubnets=subnet-AAAA,subnet-BBBB \
+    ServiceSubnets=subnet-AAAA,subnet-BBBB \
+    LoginDomainPrefix=andaaz-prod-unique \
+    DesiredApiCount=0 \
+    DesiredWorkerCount=0
+```
+
+If you connect AWS Amplify manually in the Amplify Console instead of passing `GitHubRepo` and `GitHubAccessToken` to CloudFormation:
+- Set **App root** (or monorepo root) using the root [amplify.yml](../amplify.yml).
+- Set Amplify environment variables from stack outputs:
+  - `AMPLIFY_MONOREPO_APP_ROOT=frontend`
+  - `VITE_API_BASE` = `ApiHttpsUrl` output
+  - `VITE_DIRECT_S3_UPLOAD=true`
+  - `VITE_COGNITO_DOMAIN` = `CognitoHostedDomain` output (when Cognito is enabled)
+  - `VITE_COGNITO_CLIENT_ID` = `SpaClientId` output (when Cognito is enabled)
+- Update the stack parameter `AmplifyOrigin` to your `https://<branch>.<app-id>.amplifyapp.com` URL so S3 CORS, API CORS, and Cognito callback URLs allow it.
+
+### 2. Build and push the backend/worker container image
+
+```sh
+ECR_URI=$(aws cloudformation describe-stacks --region ap-south-1 --stack-name andaaz-prod \
+  --query "Stacks[0].Outputs[?OutputKey=='EcrRepositoryUri'].OutputValue" --output text)
+aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin "${ECR_URI%/*}"
+docker build -t "${ECR_URI}:latest" .
+docker push "${ECR_URI}:latest"
+```
+
+Then scale both ECS services to `1` (and pass `AmplifyOrigin` from your Amplify app URL or `AmplifyDefaultUrl` stack output so S3 CORS, API CORS, and Cognito callbacks allow it; or configure GitHub Actions OIDC with [deploy-ecs.yml](../.github/workflows/deploy-ecs.yml)):
+
+```sh
+aws cloudformation deploy \
+  --region ap-south-1 \
+  --stack-name andaaz-prod \
+  --template-file deploy/ecs-stack.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    EnvironmentName=andaaz-prod \
+    VpcId=vpc-XXXXXXXX \
+    PublicSubnets=subnet-AAAA,subnet-BBBB \
+    ServiceSubnets=subnet-AAAA,subnet-BBBB \
+    LoginDomainPrefix=andaaz-prod-unique \
+    AmplifyOrigin=https://main.YOUR_AMPLIFY_ID.amplifyapp.com \
+    DesiredApiCount=1 \
+    DesiredWorkerCount=1
+```
+
+### 3. Monitor and clean up
+
+- **CloudWatch Logs**: `/ecs/andaaz-prod/api` and `/ecs/andaaz-prod/worker` emit single-line JSON logs with operational identifiers, stage timings, and Bedrock token counts (no transcripts or PII).
+- **CloudWatch Dashboard & Alarms**: `<EnvironmentName>-operations` dashboard plus alarms for non-empty DLQ, queue age > 600 s, and API 5xx errors.
+- **Teardown**: Empty the S3 bucket (`S3BucketName`) and ECR repository (`andaaz-prod-backend`), then delete the stack:
+
+```sh
+aws cloudformation delete-stack --region ap-south-1 --stack-name andaaz-prod
+```
+
+---
+
+## Invite-only pilot on AWS (Single EC2 + Whisper)
 
 The Mumbai pilot runs the built React app, job API, FFmpeg and CPU Whisper on one EC2 instance. Bedrock receives transcript text and sampled JPEG frames for recipe extraction. The pilot keeps video, audio-derived artifacts and SQLite on the encrypted instance disk. The regular Whisper run uses two Bedrock requests and requires no S3 bucket.
 

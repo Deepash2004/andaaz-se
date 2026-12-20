@@ -1,0 +1,700 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Andaaz Se cloud stack: AWS Amplify (React + Vite), CloudFront + ALB + ECS Fargate API,
+  SQS + DLQ, ECS Fargate Worker, S3, DynamoDB, Amazon Transcribe, Amazon Bedrock, Cognito,
+  and CloudWatch Logs, Metrics, Alarms, and Dashboard.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: andaaz-prod
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,28}[a-z0-9]'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two public subnets in separate AZs for the ALB (and Fargate tasks if using public IPs)
+  ServiceSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets for ECS Fargate API and Worker tasks
+  AssignPublicIp:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Use ENABLED for public subnets without NAT Gateway, or DISABLED with private NAT subnets
+  BedrockModelId:
+    Type: String
+    Default: qwen.qwen3-vl-235b-a22b
+  AwsMaxCalls:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 13
+  AwsEvaluate:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  ImageTag:
+    Type: String
+    Default: latest
+  DesiredApiCount:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Keep 0 on initial stack creation until the container image is pushed to ECR, then update to >= 1
+  DesiredWorkerCount:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: Keep 0 on initial stack creation until the container image is pushed to ECR, then update to >= 1
+  EnableCognito:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  LoginDomainPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '([a-z0-9][a-z0-9-]{0,61}[a-z0-9])?'
+    Description: Globally unique Cognito Hosted UI prefix (required when EnableCognito is true)
+  RetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 90
+  MaxUploads:
+    Type: Number
+    Default: 50
+    MinValue: 1
+  GitHubRepo:
+    Type: String
+    Default: ''
+    Description: Optional GitHub HTTPS URL (e.g. https://github.com/Dewolf1/andaaz-se) to provision AWS Amplify Hosting
+  GitHubBranch:
+    Type: String
+    Default: main
+  GitHubAccessToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional GitHub personal access token for AWS::Amplify::App creation
+  AmplifyOrigin:
+    Type: String
+    Default: ''
+    Description: Optional frontend HTTPS origin for CORS/Cognito when Amplify is connected outside this stack
+
+Conditions:
+  UseCognito: !Equals [!Ref EnableCognito, 'true']
+  HasLoginPrefix: !And [!Condition UseCognito, !Not [!Equals [!Ref LoginDomainPrefix, '']]]
+  CreateAmplifyApp: !And
+    - !Not [!Equals [!Ref GitHubRepo, '']]
+    - !Not [!Equals [!Ref GitHubAccessToken, '']]
+  HasCustomOrigin: !Not [!Equals [!Ref AmplifyOrigin, '']]
+
+Resources:
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireJobArtifacts
+            Status: Enabled
+            Prefix: jobs/
+            ExpirationInDays: !Ref RetentionDays
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD, PUT]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag, Content-Range, Accept-Ranges]
+            MaxAge: 3600
+            AllowedOrigins:
+              - !If [HasCustomOrigin, !Ref AmplifyOrigin, 'http://localhost:5173']
+              - 'http://127.0.0.1:5173'
+
+  JobsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${EnvironmentName}-jobs-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${EnvironmentName}-jobs'
+      VisibilityTimeout: 180
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDLQ.Arn
+        maxReceiveCount: 3
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-jobs'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${EnvironmentName}-backend'
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep last 10 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+
+  Testers:
+    Type: AWS::Cognito::UserPool
+    Condition: UseCognito
+    Properties:
+      UserPoolName: !Sub '${EnvironmentName}-testers'
+      UserPoolTier: LITE
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      UsernameAttributes: [email]
+      UsernameConfiguration: {CaseSensitive: false}
+      AutoVerifiedAttributes: [email]
+
+  SpaClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: UseCognito
+    Properties:
+      UserPoolId: !Ref Testers
+      ClientName: !Sub '${EnvironmentName}-spa'
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+      CallbackURLs:
+        - !If [HasCustomOrigin, !Sub '${AmplifyOrigin}/oauth2/callback', 'http://localhost:5173/oauth2/callback']
+        - 'http://127.0.0.1:5173/oauth2/callback'
+      LogoutURLs:
+        - !If [HasCustomOrigin, !Sub '${AmplifyOrigin}/', 'http://localhost:5173/']
+        - 'http://127.0.0.1:5173/'
+
+  TesterLogin:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: HasLoginPrefix
+    Properties:
+      Domain: !Ref LoginDomainPrefix
+      UserPoolId: !Ref Testers
+      ManagedLoginVersion: 1
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${EnvironmentName}/api'
+      RetentionInDays: 30
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${EnvironmentName}/worker'
+      RetentionInDays: 30
+
+  WorkerFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.stage = "failed" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'AndaazSe/${EnvironmentName}'
+          MetricName: WorkerJobFailures
+          MetricValue: '1'
+          DefaultValue: 0
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Inbound HTTP from CloudFront to Andaaz Se ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Inbound API traffic from ALB only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Egress-only security group for SQS worker tasks
+      VpcId: !Ref VpcId
+
+  ApiLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${EnvironmentName}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref PublicSubnets
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: '120'}
+
+  ApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${EnvironmentName}-api-tg'
+      Port: 8000
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  ApiListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApiLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  ApiCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${EnvironmentName} HTTPS frontend for Andaaz Se API ALB'
+        Origins:
+          - Id: ApiAlb
+            DomainName: !GetAtt ApiLoadBalancer.DNSName
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: ApiAlb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          MinTTL: 0
+          DefaultTTL: 0
+          MaxTTL: 0
+          ForwardedValues:
+            QueryString: true
+            Cookies: {Forward: none}
+            Headers:
+              - Authorization
+              - Content-Type
+              - Idempotency-Key
+              - Origin
+              - Access-Control-Request-Method
+              - Access-Control-Request-Headers
+
+  AmplifyServiceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateAmplifyApp
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: amplify.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess-Amplify'
+
+  AmplifyApp:
+    Type: AWS::Amplify::App
+    Condition: CreateAmplifyApp
+    Properties:
+      Name: !Sub '${EnvironmentName}-web'
+      Repository: !Ref GitHubRepo
+      AccessToken: !Ref GitHubAccessToken
+      IAMServiceRole: !GetAtt AmplifyServiceRole.Arn
+      Platform: WEB
+      EnvironmentVariables:
+        - {Name: AMPLIFY_MONOREPO_APP_ROOT, Value: frontend}
+        - {Name: VITE_API_BASE, Value: !Sub 'https://${ApiCloudFrontDistribution.DomainName}'}
+        - {Name: VITE_DIRECT_S3_UPLOAD, Value: 'true'}
+        - Name: VITE_COGNITO_DOMAIN
+          Value: !If
+            - HasLoginPrefix
+            - !Sub 'https://${LoginDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+            - ''
+        - Name: VITE_COGNITO_CLIENT_ID
+          Value: !If [UseCognito, !Ref SpaClient, '']
+      CustomRules:
+        - Source: '</^[^.]+$|\.(?!(css|gif|ico|jpg|js|png|txt|svg|woff|woff2|ttf|map|json)$)([^.]+$)/>'
+          Target: /index.html
+          Status: '200'
+
+  AmplifyBranch:
+    Type: AWS::Amplify::Branch
+    Condition: CreateAmplifyApp
+    Properties:
+      AppId: !GetAtt AmplifyApp.AppId
+      BranchName: !Ref GitHubBranch
+      EnableAutoBuild: true
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${EnvironmentName}-cluster'
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'
+
+  ApiTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ApiAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${MediaBucket.Arn}/jobs/*'
+              - Effect: Allow
+                Action: [sqs:SendMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt JobsQueue.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+                Resource: !GetAtt JobsTable.Arn
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WorkerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${MediaBucket.Arn}/jobs/*'
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !GetAtt MediaBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: ['jobs/*']
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+                Resource: !GetAtt JobsQueue.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action: [transcribe:StartTranscriptionJob, transcribe:GetTranscriptionJob]
+                Resource: '*'
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/default'
+
+  ApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${EnvironmentName}-api'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: '512'
+      Memory: '1024'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ApiTaskRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${Repository}:${ImageTag}'
+          Command: [uvicorn, backend.cloud_api:app, --host, 0.0.0.0, --port, '8000']
+          PortMappings:
+            - ContainerPort: 8000
+          Environment:
+            - {Name: ANDAAZ_AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: ANDAAZ_S3_BUCKET, Value: !Ref MediaBucket}
+            - {Name: ANDAAZ_S3_PREFIX, Value: jobs}
+            - {Name: ANDAAZ_SQS_QUEUE_URL, Value: !Ref JobsQueue}
+            - {Name: ANDAAZ_DYNAMODB_TABLE, Value: !Ref JobsTable}
+            - {Name: ANDAAZ_MAX_UPLOADS, Value: !Ref MaxUploads}
+            - {Name: ANDAAZ_RETENTION_DAYS, Value: !Ref RetentionDays}
+            - {Name: ANDAAZ_AUTH_MODE, Value: !If [UseCognito, cognito, disabled]}
+            - {Name: ANDAAZ_COGNITO_USER_POOL_ID, Value: !If [UseCognito, !Ref Testers, '']}
+            - {Name: ANDAAZ_COGNITO_CLIENT_ID, Value: !If [UseCognito, !Ref SpaClient, '']}
+            - Name: ANDAAZ_ALLOWED_ORIGINS
+              Value: !If
+                - CreateAmplifyApp
+                - !Sub 'https://${GitHubBranch}.${AmplifyApp.DefaultDomain},http://127.0.0.1:5173'
+                - !If [HasCustomOrigin, !Sub '${AmplifyOrigin},http://127.0.0.1:5173', 'http://127.0.0.1:5173']
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${EnvironmentName}-worker'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: '1024'
+      Memory: '2048'
+      EphemeralStorage:
+        SizeInGiB: 25
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${Repository}:${ImageTag}'
+          Command: [python, -m, backend.sqs_worker]
+          Environment:
+            - {Name: ANDAAZ_AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: ANDAAZ_S3_BUCKET, Value: !Ref MediaBucket}
+            - {Name: ANDAAZ_S3_PREFIX, Value: jobs}
+            - {Name: ANDAAZ_SQS_QUEUE_URL, Value: !Ref JobsQueue}
+            - {Name: ANDAAZ_DYNAMODB_TABLE, Value: !Ref JobsTable}
+            - {Name: ANDAAZ_AWS_MODEL, Value: !Ref BedrockModelId}
+            - {Name: ANDAAZ_AWS_MAX_CALLS, Value: !Ref AwsMaxCalls}
+            - {Name: ANDAAZ_AWS_EVALUATE, Value: !Ref AwsEvaluate}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: ApiListener
+    Properties:
+      ServiceName: !Sub '${EnvironmentName}-api'
+      Cluster: !Ref EcsCluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredApiCount
+      TaskDefinition: !Ref ApiTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          SecurityGroups: [!Ref ApiSecurityGroup]
+          Subnets: !Ref ServiceSubnets
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 8000
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub '${EnvironmentName}-worker'
+      Cluster: !Ref EcsCluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredWorkerCount
+      TaskDefinition: !Ref WorkerTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          SecurityGroups: [!Ref WorkerSecurityGroup]
+          Subnets: !Ref ServiceSubnets
+
+  DLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${EnvironmentName}-dlq-nonempty'
+      AlarmDescription: Alert when failed jobs move to the SQS dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobsDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+
+  QueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${EnvironmentName}-queue-age-high'
+      AlarmDescription: Alert when queued video jobs wait more than 10 minutes
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobsQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 600
+      ComparisonOperator: GreaterThanThreshold
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${EnvironmentName}-api-5xx'
+      AlarmDescription: Alert on elevated HTTP 5xx responses from the ECS API
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt ApiTargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !GetAtt ApiLoadBalancer.LoadBalancerFullName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${EnvironmentName}-operations'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "SQS Queue & DLQ Depth",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsQueue.QueueName}"],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesNotVisible", "QueueName", "${JobsQueue.QueueName}"],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsDLQ.QueueName}"]
+                ],
+                "period": 60,
+                "stat": "Maximum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Requests, 5XX & Worker Job Failures",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${ApiLoadBalancer.LoadBalancerFullName}"],
+                  ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "TargetGroup", "${ApiTargetGroup.TargetGroupFullName}", "LoadBalancer", "${ApiLoadBalancer.LoadBalancerFullName}"],
+                  ["AndaazSe/${EnvironmentName}", "WorkerJobFailures"]
+                ],
+                "period": 60,
+                "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 24, "height": 6,
+              "properties": {
+                "title": "ECS Fargate CPU & Memory Utilization",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/ECS", "CPUUtilization", "ClusterName", "${EcsCluster}", "ServiceName", "${ApiService.Name}"],
+                  ["AWS/ECS", "MemoryUtilization", "ClusterName", "${EcsCluster}", "ServiceName", "${ApiService.Name}"],
+                  ["AWS/ECS", "CPUUtilization", "ClusterName", "${EcsCluster}", "ServiceName", "${WorkerService.Name}"],
+                  ["AWS/ECS", "MemoryUtilization", "ClusterName", "${EcsCluster}", "ServiceName", "${WorkerService.Name}"]
+                ],
+                "period": 60,
+                "stat": "Average"
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiHttpsUrl:
+    Value: !Sub 'https://${ApiCloudFrontDistribution.DomainName}'
+  AlbDnsName:
+    Value: !GetAtt ApiLoadBalancer.DNSName
+  EcrRepositoryUri:
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/${Repository}'
+  S3BucketName:
+    Value: !Ref MediaBucket
+  SqsQueueUrl:
+    Value: !Ref JobsQueue
+  SqsDlqUrl:
+    Value: !Ref JobsDLQ
+  DynamoTableName:
+    Value: !Ref JobsTable
+  ClusterName:
+    Value: !Ref EcsCluster
+  ApiServiceName:
+    Value: !GetAtt ApiService.Name
+  WorkerServiceName:
+    Value: !GetAtt WorkerService.Name
+  ApiLogGroupName:
+    Value: !Ref ApiLogGroup
+  WorkerLogGroupName:
+    Value: !Ref WorkerLogGroup
+  DashboardName:
+    Value: !Ref OperationsDashboard
+  AmplifyDefaultUrl:
+    Condition: CreateAmplifyApp
+    Value: !Sub 'https://${GitHubBranch}.${AmplifyApp.DefaultDomain}'
+  UserPoolId:
+    Condition: UseCognito
+    Value: !Ref Testers
+  SpaClientId:
+    Condition: UseCognito
+    Value: !Ref SpaClient
+  CognitoHostedDomain:
+    Condition: HasLoginPrefix
+    Value: !Sub 'https://${LoginDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'

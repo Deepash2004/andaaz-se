@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from backend.aws_adapter import ProcessingError, add_aws_arguments, configured_adapter
+from backend.cues import resolve_cue_files
 from evaluation.annotations import source_metadata
 from evaluation.protocol import read
 from evaluation.run_alignment_fixture import run
@@ -282,28 +283,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def cue_files(folder, mode, recipe):
-        steps = [step for step in recipe["steps"] if step["cue_ms"] is not None]
-        if not steps:
-            return {}
-        if mode == "fixture":
-            candidates = {step["cue_ms"]: folder / f"cue-{step['cue_ms']}.jpg" for step in steps}
-        else:
-            events = read(folder / "events.json")
-            frames = {frame["id"]: frame for frame in events["frames"]}
-            by_action = {}
-            for event in events["visual"]:
-                key = event["cue_frame_id"]
-                if key and re.fullmatch(r"frame-[0-9]{3}", key) and key in frames:
-                    pair = (event["interval"]["start_ms"], frames[key]["timestamp_ms"])
-                    by_action.setdefault(pair, set()).add(key)
-            by_timestamp = {}
-            for step in steps:
-                timestamp = step["cue_ms"]
-                keys = by_action.get((step["action_ms"], timestamp), set())
-                by_timestamp.setdefault(timestamp, set()).update(keys)
-            candidates = {timestamp: folder / f"{next(iter(keys))}.jpg"
-                          for timestamp, keys in by_timestamp.items() if len(keys) == 1}
-        return {timestamp: path for timestamp, path in candidates.items() if path.is_file()}
+        return resolve_cue_files(folder, mode, recipe)
 
 
     def serve_media(self, path):
