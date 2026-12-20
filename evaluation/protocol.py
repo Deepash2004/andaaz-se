@@ -97,9 +97,12 @@ def read(path):
 
 def prepare(args):
     media = source_metadata(args.media)
-    uri = urlparse(args.s3_uri)
-    if uri.scheme != "s3" or not uri.netloc or not uri.path.strip("/") or uri.query or uri.fragment:
-        raise ValueError("supply an S3 object URI for the exact local recording")
+    content = []
+    if args.s3_uri is not None:
+        uri = urlparse(args.s3_uri)
+        if uri.scheme != "s3" or not uri.netloc or not uri.path.strip("/") or uri.query or uri.fragment:
+            raise ValueError("supply an S3 object URI for the exact local recording")
+        content.append({"video": {"format": "mp4", "source": {"s3Location": {"uri": args.s3_uri}}}})
     if args.media.suffix.lower() != ".mp4":
         raise ValueError("this protocol supports a complete MP4 recording")
     raw = read(args.transcript)
@@ -114,11 +117,10 @@ def prepare(args):
         raise ValueError("tolerance must be nonnegative")
     prompt = PROMPT.read_text(encoding="utf-8")
     schema = Prediction.model_json_schema()
+    content.append({"text": json.dumps({"transcript": raw, "output_schema": schema}, ensure_ascii=False)})
     request = {"modelId": args.model, "system": [{"text": prompt}],
-               "messages": [{"role": "user", "content": [
-                   {"video": {"format": "mp4", "source": {"s3Location": {"uri": args.s3_uri}}}},
-                   {"text": json.dumps({"transcript": raw, "output_schema": schema}, ensure_ascii=False)}
-               ]}], "inferenceConfig": {"temperature": 0, "maxTokens": 8192}}
+               "messages": [{"role": "user", "content": content}],
+               "inferenceConfig": {"temperature": 0, "maxTokens": 8192}}
     protocol = {"version": 1, "origin": args.origin, **media, "region": args.region,
                 "model_id": args.model, "transcript_sha256": digest(raw), "prompt_sha256": digest(prompt),
                 "schema_sha256": digest(schema), "request_sha256": digest(request),

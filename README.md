@@ -65,6 +65,8 @@ The [architecture decisions](docs/DECISIONS.md) explain the implementation choic
 
 ## Run the real AWS path
 
+The AWS pilot uses local Whisper for Hindi and sends transcript text and sampled frames to Bedrock in Mumbai. See [Whisper worker setup](docs/API.md#local-whisper-with-bedrock) and the [invite-only deployment runbook](deploy/README.md).
+
 The [AWS smoke-test runbook](docs/API.md#run-the-live-aws-smoke-test) describes supported configuration, consent, region and cost boundaries. After the operator approves a clip and usage ceiling, use the configured AWS worker to capture raw transcription, baseline output, no-agent and re-look results under `private/`. This directory is ignored by Git. The command emits source fingerprints and counts for the progress record.
 
 ## Reproduce the offline checks

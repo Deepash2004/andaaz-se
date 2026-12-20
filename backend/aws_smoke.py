@@ -16,7 +16,7 @@ from evaluation.comparison import baseline_output
 from evaluation.protocol import BaselineCapture, Prediction, read, verify_pack
 
 
-def verify_run(folder, metadata):
+def verify_run(folder, metadata, *, evaluate=True):
     pack = read(folder / "pack.json")
     protocol, fingerprint = verify_pack(pack)
     if any(protocol[key] != value for key, value in metadata.items()):
@@ -27,6 +27,16 @@ def verify_run(folder, metadata):
     capture = capture_no_agent(pack, upstream)
     if capture != read(folder / "no-agent.json"):
         raise ValueError("no-agent capture differs from upstream")
+    recipe = Prediction.model_validate(capture["prediction"])
+    if not transcript or not events["visual"] or not recipe.steps:
+        raise ValueError("smoke clip needs timestamped speech, a visible action and a recipe step")
+    summary = {"protocol_sha256": fingerprint, "source_sha256": metadata["source_sha256"],
+               "duration_ms": metadata["duration_ms"], "transcript_segments": len(transcript),
+               "visual_events": len(events["visual"]), "recipe_steps": len(recipe.steps),
+               "extraction_model_calls": capture["usage"]["model_calls"], "baseline_model_calls": 0,
+               "relook_model_calls": 0, "inspection_model_calls": 0, "relook_outcomes": {}}
+    if not evaluate:
+        return summary
     baseline_path = folder / "baseline.json"
     if not baseline_path.exists():
         raise ValueError("no baseline response captured")
@@ -34,18 +44,11 @@ def verify_run(folder, metadata):
     if baseline.protocol_sha256 != fingerprint:
         raise ValueError("baseline differs from the frozen pack")
     Prediction.model_validate(baseline_output(baseline.response))
-    recipe = Prediction.model_validate(capture["prediction"])
-    if not transcript or not events["visual"] or not recipe.steps:
-        raise ValueError("smoke clip needs timestamped speech, a visible action and a recipe step")
     relook = read(folder / "relook.json")
     _, usage, outcomes = read_relook(pack, json.loads(upstream), relook, events)
-    inspections = relook.get("inspection_model_calls", 0)
-    return {"protocol_sha256": fingerprint, "source_sha256": metadata["source_sha256"],
-            "duration_ms": metadata["duration_ms"], "transcript_segments": len(transcript),
-            "visual_events": len(events["visual"]), "recipe_steps": len(recipe.steps),
-            "extraction_model_calls": capture["usage"]["model_calls"], "baseline_model_calls": 1,
-            "relook_model_calls": usage.model_calls, "inspection_model_calls": inspections,
-            "relook_outcomes": outcomes}
+    summary.update(baseline_model_calls=1, relook_model_calls=usage.model_calls,
+                   inspection_model_calls=relook.get("inspection_model_calls", 0), relook_outcomes=outcomes)
+    return summary
 
 
 def main(argv=None, *, adapter_factory=configured_adapter):
@@ -56,10 +59,14 @@ def main(argv=None, *, adapter_factory=configured_adapter):
     parser.add_argument("--require-inspection", action="store_true",
                         help="Fail unless the re-look tool sends frames for inspection")
     add_aws_arguments(parser)
-    parser.set_defaults(aws_evaluate=True, aws_max_calls=2)
+    parser.set_defaults(aws_evaluate=None, aws_max_calls=2)
     args = parser.parse_args(argv)
     if not args.confirm_live_aws:
         parser.error("--confirm-live-aws is required before sending media to AWS")
+    if args.aws_evaluate is None:
+        args.aws_evaluate = args.whisper_model is None
+    if args.require_inspection and not args.aws_evaluate:
+        parser.error("--require-inspection requires --aws-evaluate")
 
     job = None
     try:
@@ -84,7 +91,7 @@ def main(argv=None, *, adapter_factory=configured_adapter):
             print(json.dumps({"status": "failed", "job_id": job, "error": status["error"],
                               "artifacts": str(folder)}), file=sys.stderr)
             return 1
-        summary = verify_run(folder, metadata)
+        summary = verify_run(folder, metadata, evaluate=args.aws_evaluate)
         result = {"status": "passed", "job_id": job, "artifacts": str(folder), **summary}
         if args.require_inspection and not summary["inspection_model_calls"]:
             result.update(status="failed", error="inspection_not_exercised")

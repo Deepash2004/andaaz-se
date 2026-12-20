@@ -26,6 +26,8 @@ Consider SAM, Step Functions Standard and Lambda only after the core experience 
 
 ## 2. Verify the exact AWS path before building on it
 
+The invite-only Mumbai pilot replaces Transcribe with Whisper.cpp on the worker. Existing recipe extraction accepts the same timestamped transcript and sampled JPEGs. The in-region Bedrock model is `qwen.qwen3-vl-235b-a22b`, verified with one generated JPEG and text request. Keep whole-video evaluation optional because this model accepts text and images. The pilot uses one EC2 worker with Cognito sign-in and encrypted private job storage. [Pilot deployment](../deploy/README.md) · [Qwen3 VL model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-vl-235b-a22b.html)
+
 | Choice | Documented constraint and consequence |
 | --- | --- |
 | Nova 2 Lite on Bedrock Runtime | `Converse` supports image, text and video input and client-side tool use. The model card lists native Bedrock structured outputs as unsupported. Validate extracted fields with Pydantic and evidence checks, permit one bounded repair on malformed extraction, then flag the failure. The single-prompt benchmark preserves the first answer. [Model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-2-lite.html) |

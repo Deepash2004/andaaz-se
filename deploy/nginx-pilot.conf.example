@@ -1,0 +1,44 @@
+server {
+    listen 443 ssl;
+    server_name HOSTNAME;
+    ssl_certificate /etc/letsencrypt/live/HOSTNAME/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/HOSTNAME/privkey.pem;
+    root /opt/andaaz-se/frontend/dist;
+    client_max_body_size 150m;
+    add_header Referrer-Policy no-referrer always;
+
+    location /oauth2/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:4180;
+        proxy_set_header Host $server_name;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Auth-Request-Redirect $request_uri;
+    }
+
+    location = /oauth2/auth {
+        internal;
+        proxy_pass http://127.0.0.1:4180;
+        proxy_set_header Host $server_name;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Auth-Request-Redirect $request_uri;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+    }
+
+    location /api/ {
+        auth_request /oauth2/auth;
+        auth_request_set $andaaz_owner $upstream_http_x_auth_request_user;
+        proxy_set_header X-Andaaz-User $andaaz_owner;
+        include /etc/nginx/andaaz-proxy-token.conf;
+        proxy_set_header Host 127.0.0.1:8765;
+        proxy_pass http://127.0.0.1:8765;
+    }
+
+    location / {
+        auth_request /oauth2/auth;
+        error_page 401 = /oauth2/sign_in;
+        try_files $uri $uri/ /index.html;
+    }
+}
