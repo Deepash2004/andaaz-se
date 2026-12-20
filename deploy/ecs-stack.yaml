@@ -404,6 +404,9 @@ Resources:
                 Action: [s3:GetObject, s3:PutObject]
                 Resource: !Sub '${MediaBucket.Arn}/jobs/*'
               - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !GetAtt MediaBucket.Arn
+              - Effect: Allow
                 Action: [sqs:SendMessage, sqs:GetQueueAttributes]
                 Resource: !GetAtt JobsQueue.Arn
               - Effect: Allow
