@@ -1,0 +1,13 @@
+{
+  "name": "andaaz-se",
+  "spa_fallback": "/index.html",
+  "env": {
+    "production": {},
+    "preview": {}
+  },
+  "deploy": {
+    "install": "npm ci",
+    "build": "npm run build",
+    "output_directory": "dist"
+  }
+}
